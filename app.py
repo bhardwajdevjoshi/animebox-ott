@@ -16,11 +16,19 @@ from http import cookies
 from datetime import date, datetime
 from collections import Counter
 
-DB_NAME = "animebox_pro.db"
-IMG_CACHE_DIR = "cache_imgs"
-PORT = int(os.environ.get("PORT", 8080))
-HOST = "0.0.0.0" if os.environ.get("RENDER") == "true" or os.environ.get("PORT") else "127.0.0.1"
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin123")
+DB_NAME = os.environ.get("ANIMEBOX_DB", "animebox_pro.db")
+IMG_CACHE_DIR = os.environ.get("ANIMEBOX_IMG_CACHE", "cache_imgs")
+HOST = os.environ.get("ANIMEBOX_HOST", "127.0.0.1")
+PORT = int(os.environ.get("ANIMEBOX_PORT", "8080"))
+SITE_BASE_URL = os.environ.get("SITE_BASE_URL", f"http://{HOST}:{PORT}").rstrip("/")
+
+# Google Search Console verification settings:
+# 1) Meta tag: set GOOGLE_SITE_VERIFICATION to the content token (e.g., "abc123XYZ...")
+# 2) HTML file: set GOOGLE_VERIFICATION_FILE to exact filename (e.g., "google1234567890abcdef.html")
+GOOGLE_SITE_VERIFICATION = os.environ.get("GOOGLE_SITE_VERIFICATION", "").strip()
+GOOGLE_VERIFICATION_FILE = os.environ.get("GOOGLE_VERIFICATION_FILE", "").strip()
+
+ADMIN_PASSWORD = os.environ.get("ANIMEBOX_ADMIN_PASSWORD", "admin123")
 ADMIN_TOKEN = hashlib.sha256(f"animebox_salt_{ADMIN_PASSWORD}".encode()).hexdigest()
 AUTO_SYNC_INTERVAL_SEC = 6 * 3600  # Refresh top/seasonal anime every 6 hours
 
@@ -385,7 +393,7 @@ def _download_image_bytes(url: str):
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "AnimeBoxOTT/1.2 (https://github.com/example/animebox)",
+                "User-Agent": "AnimeBoxOTT/1.3 (https://github.com/example/animebox)",
                 "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
                 "Referer": "https://myanimelist.net/"
             }
@@ -410,7 +418,7 @@ def fetch_reliable_poster(title: str) -> str:
         req = urllib.request.Request(
             "https://graphql.anilist.co",
             data=gql,
-            headers={"Content-Type": "application/json", "User-Agent": "AnimeBoxOTT/1.2"}
+            headers={"Content-Type": "application/json", "User-Agent": "AnimeBoxOTT/1.3"}
         )
         with urllib.request.urlopen(req, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -425,7 +433,7 @@ def fetch_reliable_poster(title: str) -> str:
         q = urllib.parse.quote(title)
         req = urllib.request.Request(
             f"https://api.jikan.moe/v4/anime?q={q}&limit=1&sfw=true",
-            headers={"User-Agent": "AnimeBoxOTT/1.2"}
+            headers={"User-Agent": "AnimeBoxOTT/1.3"}
         )
         with urllib.request.urlopen(req, timeout=3) as resp:
             jdata = json.loads(resp.read().decode("utf-8"))
@@ -445,7 +453,7 @@ def fetch_jikan_credits(title: str):
         q = urllib.parse.quote(title)
         req = urllib.request.Request(
             f"https://api.jikan.moe/v4/anime?q={q}&limit=1&sfw=true",
-            headers={"User-Agent": "AnimeBoxOTT/1.2"}
+            headers={"User-Agent": "AnimeBoxOTT/1.3"}
         )
         with urllib.request.urlopen(req, timeout=3) as resp:
             sdata = json.loads(resp.read().decode("utf-8"))
@@ -458,7 +466,7 @@ def fetch_jikan_credits(title: str):
 
         st_req = urllib.request.Request(
             f"https://api.jikan.moe/v4/anime/{mal_id}/staff",
-            headers={"User-Agent": "AnimeBoxOTT/1.2"}
+            headers={"User-Agent": "AnimeBoxOTT/1.3"}
         )
         with urllib.request.urlopen(st_req, timeout=3) as st_resp:
             st_data = json.loads(st_resp.read().decode("utf-8")).get("data", [])
@@ -473,7 +481,7 @@ def fetch_jikan_credits(title: str):
 
         ch_req = urllib.request.Request(
             f"https://api.jikan.moe/v4/anime/{mal_id}/characters",
-            headers={"User-Agent": "AnimeBoxOTT/1.2"}
+            headers={"User-Agent": "AnimeBoxOTT/1.3"}
         )
         with urllib.request.urlopen(ch_req, timeout=3) as ch_resp:
             ch_data = json.loads(ch_resp.read().decode("utf-8")).get("data", [])
@@ -503,7 +511,7 @@ def _jikan_person_portrait(person_name: str) -> str:
         q = urllib.parse.quote(person_name)
         req = urllib.request.Request(
             f"https://api.jikan.moe/v4/people?q={q}&limit=1",
-            headers={"User-Agent": "AnimeBoxOTT/1.2"}
+            headers={"User-Agent": "AnimeBoxOTT/1.3"}
         )
         with urllib.request.urlopen(req, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8")).get("data", [])
@@ -519,7 +527,7 @@ def _extract_other_works(person_name: str, summary_text: str) -> str:
     try:
         sq = urllib.parse.quote(f'"{person_name}" anime OR manga OR series OR film')
         url = f"https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={sq}&srlimit=6&format=json"
-        req = urllib.request.Request(url, headers={"User-Agent": "AnimeBoxOTT/1.2"})
+        req = urllib.request.Request(url, headers={"User-Agent": "AnimeBoxOTT/1.3"})
         with urllib.request.urlopen(req, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             for item in data.get("query", {}).get("search", []):
@@ -583,7 +591,7 @@ def fetch_wikipedia_person(raw_name: str) -> dict:
         try:
             slug = urllib.parse.quote(cand.replace(" ", "_"))
             url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}"
-            req = urllib.request.Request(url, headers={"User-Agent": "AnimeBoxOTT/1.2 (https://example.local)"})
+            req = urllib.request.Request(url, headers={"User-Agent": "AnimeBoxOTT/1.3 (https://example.local)"})
             with urllib.request.urlopen(req, timeout=3) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 if data.get("type") == "disambiguation":
@@ -695,7 +703,6 @@ def _upsert_anime_records(records: list):
 
 
 def sync_from_jikan_endpoints() -> int:
-    """Pulls top anime and current season anime automatically from Jikan v4."""
     endpoints = [
         "https://api.jikan.moe/v4/top/anime?page=1&limit=20&sfw=true",
         "https://api.jikan.moe/v4/seasons/now?page=1&limit=20&sfw=true"
@@ -707,7 +714,7 @@ def sync_from_jikan_endpoints() -> int:
         if idx > 0:
             time.sleep(0.45)
         try:
-            req = urllib.request.Request(ep, headers={"User-Agent": "AnimeBoxOTT/1.2"})
+            req = urllib.request.Request(ep, headers={"User-Agent": "AnimeBoxOTT/1.3"})
             with urllib.request.urlopen(req, timeout=5) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
                 for item in payload.get("data", []):
@@ -744,7 +751,6 @@ def sync_from_jikan_endpoints() -> int:
 
 
 def sync_from_anilist_trending() -> int:
-    """Pulls trending and popular anime from AniList GraphQL API."""
     query = """
     query {
       Page(page: 1, perPage: 20) {
@@ -767,7 +773,7 @@ def sync_from_anilist_trending() -> int:
         req = urllib.request.Request(
             "https://graphql.anilist.co",
             data=json.dumps({"query": query}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "User-Agent": "AnimeBoxOTT/1.2"}
+            headers={"Content-Type": "application/json", "User-Agent": "AnimeBoxOTT/1.3"}
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -1077,7 +1083,6 @@ body {{ {bg_css} color: #f8fafc; min-height: 100vh; }}
 }}
 .wiki-portrait {{ width: 112px; height: 112px; border-radius: 12px; object-fit: cover; object-position: top; border: 2px solid var(--accent); flex-shrink: 0; cursor: zoom-in; }}
 
-/* Fullscreen Lightbox */
 .lightbox-overlay {{
     display: none; position: fixed; inset: 0; z-index: 9999;
     background: rgba(3, 6, 12, 0.94); backdrop-filter: blur(10px);
@@ -1107,9 +1112,14 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
 
     def is_admin(self) -> bool:
         cookie_header = self.headers.get("Cookie", "")
-        c = cookies.SimpleCookie()
-        c.load(cookie_header)
-        return "animebox_admin" in c and c["animebox_admin"].value == ADMIN_TOKEN
+        if not cookie_header:
+            return False
+        try:
+            c = cookies.SimpleCookie()
+            c.load(cookie_header)
+            return "animebox_admin" in c and c["animebox_admin"].value == ADMIN_TOKEN
+        except Exception:
+            return False
 
     def redirect(self, location: str, set_cookie: str = None):
         self.send_response(303)
@@ -1127,13 +1137,13 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
         if parsed.path == "/admin_login":
             pwd = form.get("password", [""])[0]
             if pwd == ADMIN_PASSWORD:
-                self.redirect("/?msg=admin_ok", f"animebox_admin={ADMIN_TOKEN}; Path=/; HttpOnly")
+                self.redirect("/?msg=admin_ok", f"animebox_admin={ADMIN_TOKEN}; Path=/; HttpOnly; SameSite=Lax")
             else:
                 self.redirect("/?msg=admin_fail")
             return
 
         if parsed.path == "/admin_logout":
-            self.redirect("/?msg=logged_out", "animebox_admin=; Path=/; Max-Age=0")
+            self.redirect("/?msg=logged_out", "animebox_admin=; Path=/; Max-Age=0; SameSite=Lax")
             return
 
         if parsed.path == "/admin_bg":
@@ -1202,6 +1212,59 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         params = urllib.parse.parse_qs(parsed.query)
         admin_logged_in = self.is_admin()
+
+        # Google Search Console HTML file verification endpoint
+        if GOOGLE_VERIFICATION_FILE and parsed.path.lstrip("/") == GOOGLE_VERIFICATION_FILE:
+            token_name = os.path.splitext(GOOGLE_VERIFICATION_FILE)[0]
+            body = f"google-site-verification: {token_name}.html\n".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        # robots.txt for search engine crawlers
+        if parsed.path == "/robots.txt":
+            robots_txt = (
+                "User-agent: *\n"
+                "Allow: /\n"
+                f"Sitemap: {SITE_BASE_URL}/sitemap.xml\n"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            self.wfile.write(robots_txt)
+            return
+
+        # sitemap.xml for search engine discovery
+        if parsed.path == "/sitemap.xml":
+            conn = get_conn()
+            rows = conn.execute("SELECT imdb_id, last_updated FROM anime_catalog ORDER BY rowid DESC LIMIT 100").fetchall()
+            conn.close()
+            today_iso = str(date.today())
+            urls_xml = [
+                f"  <url><loc>{html.escape(SITE_BASE_URL)}/</loc><lastmod>{today_iso}</lastmod><changefreq>daily</changefreq><priority>1.0</priority></url>"
+            ]
+            for iid, upd in rows:
+                loc = f"{SITE_BASE_URL}/?detail={urllib.parse.quote(iid)}"
+                lastmod = upd if upd else today_iso
+                urls_xml.append(
+                    f"  <url><loc>{html.escape(loc)}</loc><lastmod>{html.escape(lastmod)}</lastmod><changefreq>weekly</changefreq><priority>0.7</priority></url>"
+                )
+            xml_bytes = (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+                + "\n".join(urls_xml)
+                + "\n</urlset>\n"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/xml; charset=utf-8")
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            self.wfile.write(xml_bytes)
+            return
 
         if parsed.path == "/avatar":
             raw_name = params.get("name", [""])[0].strip()
@@ -1332,6 +1395,10 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
                 all_rows = cur.execute("SELECT * FROM anime_catalog ORDER BY rowid DESC").fetchall()
 
         detail_html = ""
+        page_title = "ANIMEBOX OTT — Customizable Anime Streaming Hub"
+        meta_desc = "Discover, filter, and track anime by story premise, genre, creators, and voice artists on ANIMEBOX OTT."
+        canonical_url = f"{SITE_BASE_URL}/"
+
         if detail_id:
             d_row = next((x for x in all_rows if x[0] == detail_id), None)
             if d_row:
@@ -1339,6 +1406,10 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
                     d_row[0], d_row[1], d_row[2], d_row[3], d_row[4], d_row[5],
                     d_row[6], d_row[7], d_row[8], d_row[9], d_row[10], d_row[11]
                 )
+                page_title = f"{d_title} ({d_yr}) — ANIMEBOX OTT"
+                meta_desc = (d_plot or meta_desc)[:160]
+                canonical_url = f"{SITE_BASE_URL}/?detail={urllib.parse.quote(d_iid)}"
+
                 d_writers = (d_row[12] if len(d_row) > 12 and d_row[12] else "").strip()
                 d_vas = (d_row[13] if len(d_row) > 13 and d_row[13] else "").strip()
 
@@ -1505,7 +1576,7 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
 
         banners = {
             "admin_ok": ("#065f46", "Admin Mode Unlocked! You can now change the global OTT background wallpaper & brightness."),
-            "admin_fail": ("#991b1b", "Incorrect Admin Password. (Default: admin123)"),
+            "admin_fail": ("#991b1b", "Incorrect Admin Password."),
             "logged_out": ("#1e293b", "Logged out of Admin Mode."),
             "bg_updated": ("#0e7490", "Global OTT Background Wallpaper & Brightness updated in SQLite!"),
             "anime_added": ("#065f46", "Your custom anime has been saved to the SQLite database!"),
@@ -1705,14 +1776,21 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
             for c in ["Action", "Adventure", "Supernatural", "Fantasy", "Psychological", "Mystery", "Drama", "Sci-Fi", "Comedy", "Romance", "Horror", "Sport"]
         ])
 
+        google_meta_tag = (
+            f'<meta name="google-site-verification" content="{html.escape(GOOGLE_SITE_VERIFICATION, quote=True)}">'
+            if GOOGLE_SITE_VERIFICATION else ""
+        )
+
         page_html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="ANIMEBOX OTT — Search anime by title, genre, story hook, or ending vibe with auto-synced catalog and creator profiles.">
+<meta name="description" content="{html.escape(meta_desc, quote=True)}">
 <meta name="referrer" content="no-referrer">
-<title>ANIMEBOX OTT — Customizable Anime Streaming Hub</title>
+<link rel="canonical" href="{html.escape(canonical_url, quote=True)}">
+{google_meta_tag}
+<title>{html.escape(page_title)}</title>
 <style>{rendered_css}</style>
 </head>
 <body>
@@ -1887,11 +1965,9 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     init_db()
     start_background_scheduler()
-    if os.environ.get("RENDER") != "true" and not os.environ.get("PORT"):
-        url = f"http://127.0.0.1:{PORT}"
-        print(f"[ANIMEBOX OTT] Ready! Default Admin Password: {ADMIN_PASSWORD}")
-        print(f"[ANIMEBOX OTT] Running at {url} — Press Ctrl+C to stop.")
-        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
-    else:
-        print(f"[ANIMEBOX OTT] Server listening on {HOST}:{PORT}")
+    url = f"http://{HOST}:{PORT}"
+    print(f"[ANIMEBOX OTT] Public Site URL: {SITE_BASE_URL}")
+    print(f"[ANIMEBOX OTT] Listening on {HOST}:{PORT} — Press Ctrl+C to stop.")
+    if HOST in ("127.0.0.1", "localhost"):
+        threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{PORT}")).start()
     ThreadingHTTPServer((HOST, PORT), AnimeBoxHandler).serve_forever()
