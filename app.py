@@ -30,7 +30,9 @@ GOOGLE_VERIFICATION_FILE = os.environ.get("GOOGLE_VERIFICATION_FILE", "").strip(
 
 ADMIN_PASSWORD = os.environ.get("ANIMEBOX_ADMIN_PASSWORD", "admin123")
 ADMIN_TOKEN = hashlib.sha256(f"animebox_salt_{ADMIN_PASSWORD}".encode()).hexdigest()
-AUTO_SYNC_INTERVAL_SEC = 6 * 3600  # Refresh top/seasonal anime every 6 hours
+AUTO_SYNC_INTERVAL_SEC = int(os.environ.get("ANIMEBOX_SYNC_INTERVAL_SEC", "300"))
+SCHEDULER_POLL_SEC = int(os.environ.get("ANIMEBOX_SCHEDULER_POLL_SEC", "30"))
+MAX_SYNC_PAGES = 5
 
 DEFAULT_BG_URL = "https://images.unsplash.com/photo-1578632767115-351597cf2477?auto=format&fit=crop&w=1920&q=80"
 
@@ -213,6 +215,8 @@ CURATED_ANIME = [
 
 _sync_lock = threading.Lock()
 _last_auto_sync = 0.0
+_sync_page_cursor = 0
+_sync_in_progress = False
 
 
 def get_conn():
@@ -221,6 +225,15 @@ def get_conn():
     conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA synchronous = NORMAL;")
     return conn
+
+
+def get_catalog_count() -> int:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT COUNT(*) FROM anime_catalog").fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        conn.close()
 
 
 def init_db():
@@ -390,12 +403,14 @@ def _download_image_bytes(url: str):
         return cached_data, cached_ctype
 
     try:
+        parsed_u = urllib.parse.urlparse(url)
+        origin = f"{parsed_u.scheme}://{parsed_u.netloc}/" if parsed_u.netloc else "https://myanimelist.net/"
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "AnimeBoxOTT/1.3 (https://github.com/example/animebox)",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                 "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-                "Referer": "https://myanimelist.net/"
+                "Referer": origin
             }
         )
         with urllib.request.urlopen(req, timeout=4) as resp:
@@ -409,16 +424,104 @@ def _download_image_bytes(url: str):
     return None, None
 
 
-def fetch_reliable_poster(title: str) -> str:
+def extract_youtube_id(url_or_id: str) -> str:
+    val = (url_or_id or "").strip()
+    if not val:
+        return ""
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", val):
+        return val
+    try:
+        parsed = urllib.parse.urlparse(val)
+        host = (parsed.netloc or "").lower()
+        if "youtu.be" in host:
+            vid = parsed.path.lstrip("/").split("/")[0]
+            return vid if re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) else ""
+        if "youtube.com" in host or "youtube-nocookie.com" in host:
+            qs = urllib.parse.parse_qs(parsed.query)
+            if "v" in qs and re.fullmatch(r"[A-Za-z0-9_-]{11}", qs["v"][0]):
+                return qs["v"][0]
+            parts = [p for p in parsed.path.split("/") if p]
+            for marker in ("embed", "shorts", "live", "v"):
+                if marker in parts:
+                    idx = parts.index(marker)
+                    if idx + 1 < len(parts) and re.fullmatch(r"[A-Za-z0-9_-]{11}", parts[idx + 1]):
+                        return parts[idx + 1]
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_page_thumbnail(page_url: str) -> str:
+    try:
+        req = urllib.request.Request(
+            page_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "html" not in ctype and "xml" not in ctype:
+                return ""
+            raw_html = resp.read(250_000).decode("utf-8", errors="ignore")
+
+        patterns = [
+            r'<meta[^>]+(?:property|name)=["\']og:image(?::url)?["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']og:image(?::url)?["\']',
+            r'<meta[^>]+(?:property|name)=["\']twitter:image(?::src)?["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']twitter:image(?::src)?["\']',
+            r'<link[^>]+rel=["\']image_src["\'][^>]+href=["\']([^"\']+)["\']',
+        ]
+        for pat in patterns:
+            m = re.search(pat, raw_html, flags=re.IGNORECASE)
+            if m and m.group(1).strip():
+                found = html.unescape(m.group(1).strip())
+                return urllib.parse.urljoin(page_url, found)
+    except Exception:
+        pass
+    return ""
+
+
+def resolve_thumbnail_url(source_url: str) -> str:
+    src = (source_url or "").strip()
+    if not src:
+        return ""
+
+    yt_id = extract_youtube_id(src)
+    if yt_id:
+        max_url = f"https://i.ytimg.com/vi/{yt_id}/maxresdefault.jpg"
+        data, _ = _download_image_bytes(max_url)
+        if data:
+            return max_url
+        return f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg"
+
+    if not src.startswith("http"):
+        return src
+
+    if re.search(r"\.(jpg|jpeg|png|webp|gif|avif)(\?.*)?$", src, flags=re.IGNORECASE):
+        return src
+
+    og_img = _extract_page_thumbnail(src)
+    return og_img or src
+
+
+def fetch_reliable_poster(title_or_url: str) -> str:
+    raw = (title_or_url or "").strip()
+    if raw.startswith("http") or extract_youtube_id(raw):
+        resolved = resolve_thumbnail_url(raw)
+        if resolved:
+            return resolved
+
     try:
         gql = json.dumps({
             "query": "query ($s: String) { Media(search: $s, type: ANIME) { coverImage { extraLarge large } } }",
-            "variables": {"s": title}
+            "variables": {"s": raw}
         }).encode("utf-8")
         req = urllib.request.Request(
             "https://graphql.anilist.co",
             data=gql,
-            headers={"Content-Type": "application/json", "User-Agent": "AnimeBoxOTT/1.3"}
+            headers={"Content-Type": "application/json", "User-Agent": "AnimeBoxOTT/1.4"}
         )
         with urllib.request.urlopen(req, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -430,10 +533,10 @@ def fetch_reliable_poster(title: str) -> str:
         pass
 
     try:
-        q = urllib.parse.quote(title)
+        q = urllib.parse.quote(raw)
         req = urllib.request.Request(
             f"https://api.jikan.moe/v4/anime?q={q}&limit=1&sfw=true",
-            headers={"User-Agent": "AnimeBoxOTT/1.3"}
+            headers={"User-Agent": "AnimeBoxOTT/1.4"}
         )
         with urllib.request.urlopen(req, timeout=3) as resp:
             jdata = json.loads(resp.read().decode("utf-8"))
@@ -453,7 +556,7 @@ def fetch_jikan_credits(title: str):
         q = urllib.parse.quote(title)
         req = urllib.request.Request(
             f"https://api.jikan.moe/v4/anime?q={q}&limit=1&sfw=true",
-            headers={"User-Agent": "AnimeBoxOTT/1.3"}
+            headers={"User-Agent": "AnimeBoxOTT/1.4"}
         )
         with urllib.request.urlopen(req, timeout=3) as resp:
             sdata = json.loads(resp.read().decode("utf-8"))
@@ -466,7 +569,7 @@ def fetch_jikan_credits(title: str):
 
         st_req = urllib.request.Request(
             f"https://api.jikan.moe/v4/anime/{mal_id}/staff",
-            headers={"User-Agent": "AnimeBoxOTT/1.3"}
+            headers={"User-Agent": "AnimeBoxOTT/1.4"}
         )
         with urllib.request.urlopen(st_req, timeout=3) as st_resp:
             st_data = json.loads(st_resp.read().decode("utf-8")).get("data", [])
@@ -481,7 +584,7 @@ def fetch_jikan_credits(title: str):
 
         ch_req = urllib.request.Request(
             f"https://api.jikan.moe/v4/anime/{mal_id}/characters",
-            headers={"User-Agent": "AnimeBoxOTT/1.3"}
+            headers={"User-Agent": "AnimeBoxOTT/1.4"}
         )
         with urllib.request.urlopen(ch_req, timeout=3) as ch_resp:
             ch_data = json.loads(ch_resp.read().decode("utf-8")).get("data", [])
@@ -511,7 +614,7 @@ def _jikan_person_portrait(person_name: str) -> str:
         q = urllib.parse.quote(person_name)
         req = urllib.request.Request(
             f"https://api.jikan.moe/v4/people?q={q}&limit=1",
-            headers={"User-Agent": "AnimeBoxOTT/1.3"}
+            headers={"User-Agent": "AnimeBoxOTT/1.4"}
         )
         with urllib.request.urlopen(req, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8")).get("data", [])
@@ -527,7 +630,7 @@ def _extract_other_works(person_name: str, summary_text: str) -> str:
     try:
         sq = urllib.parse.quote(f'"{person_name}" anime OR manga OR series OR film')
         url = f"https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={sq}&srlimit=6&format=json"
-        req = urllib.request.Request(url, headers={"User-Agent": "AnimeBoxOTT/1.3"})
+        req = urllib.request.Request(url, headers={"User-Agent": "AnimeBoxOTT/1.4"})
         with urllib.request.urlopen(req, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             for item in data.get("query", {}).get("search", []):
@@ -591,7 +694,7 @@ def fetch_wikipedia_person(raw_name: str) -> dict:
         try:
             slug = urllib.parse.quote(cand.replace(" ", "_"))
             url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}"
-            req = urllib.request.Request(url, headers={"User-Agent": "AnimeBoxOTT/1.3 (https://example.local)"})
+            req = urllib.request.Request(url, headers={"User-Agent": "AnimeBoxOTT/1.4 (https://example.local)"})
             with urllib.request.urlopen(req, timeout=3) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 if data.get("type") == "disambiguation":
@@ -702,22 +805,31 @@ def _upsert_anime_records(records: list):
     return saved
 
 
-def sync_from_jikan_endpoints() -> int:
+def sync_from_jikan_endpoints(page: int = 1) -> int:
+    safe_page = max(1, int(page))
     endpoints = [
-        "https://api.jikan.moe/v4/top/anime?page=1&limit=20&sfw=true",
-        "https://api.jikan.moe/v4/seasons/now?page=1&limit=20&sfw=true"
+        f"https://api.jikan.moe/v4/top/anime?page={safe_page}&limit=20&sfw=true",
+        f"https://api.jikan.moe/v4/seasons/now?page={safe_page}&limit=20&sfw=true"
     ]
     batch = []
     seen_ids = set()
 
     for idx, ep in enumerate(endpoints):
         if idx > 0:
-            time.sleep(0.45)
+            time.sleep(0.5)
         try:
-            req = urllib.request.Request(ep, headers={"User-Agent": "AnimeBoxOTT/1.3"})
+            req = urllib.request.Request(ep, headers={"User-Agent": "AnimeBoxOTT/1.4"})
             with urllib.request.urlopen(req, timeout=5) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
-                for item in payload.get("data", []):
+                items = payload.get("data", [])
+                if not items and safe_page > 1:
+                    fallback_ep = ep.replace(f"page={safe_page}", "page=1")
+                    time.sleep(0.5)
+                    fb_req = urllib.request.Request(fallback_ep, headers={"User-Agent": "AnimeBoxOTT/1.4"})
+                    with urllib.request.urlopen(fb_req, timeout=5) as fb_resp:
+                        items = json.loads(fb_resp.read().decode("utf-8")).get("data", [])
+
+                for item in items:
                     mal_id = item.get("mal_id")
                     if not mal_id:
                         continue
@@ -750,10 +862,11 @@ def sync_from_jikan_endpoints() -> int:
     return _upsert_anime_records(batch)
 
 
-def sync_from_anilist_trending() -> int:
+def sync_from_anilist_trending(page: int = 1) -> int:
+    safe_page = max(1, int(page))
     query = """
-    query {
-      Page(page: 1, perPage: 20) {
+    query ($page: Int) {
+      Page(page: $page, perPage: 20) {
         media(type: ANIME, sort: [TRENDING_DESC, POPULARITY_DESC], isAdult: false) {
           id
           idMal
@@ -772,8 +885,8 @@ def sync_from_anilist_trending() -> int:
     try:
         req = urllib.request.Request(
             "https://graphql.anilist.co",
-            data=json.dumps({"query": query}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "User-Agent": "AnimeBoxOTT/1.3"}
+            data=json.dumps({"query": query, "variables": {"page": safe_page}}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": "AnimeBoxOTT/1.4"}
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -806,16 +919,20 @@ def sync_from_anilist_trending() -> int:
 
 
 def run_automatic_catalog_sync(force: bool = False):
-    global _last_auto_sync
+    global _last_auto_sync, _sync_page_cursor, _sync_in_progress
     now = time.time()
     if not force and (now - _last_auto_sync) < AUTO_SYNC_INTERVAL_SEC:
         return
     if not _sync_lock.acquire(blocking=False):
         return
+    _sync_in_progress = True
     try:
+        page_to_fetch = (_sync_page_cursor % MAX_SYNC_PAGES) + 1
+        _sync_page_cursor += 1
         _last_auto_sync = time.time()
-        count_al = sync_from_anilist_trending()
-        count_jk = sync_from_jikan_endpoints()
+
+        count_al = sync_from_anilist_trending(page=page_to_fetch)
+        count_jk = sync_from_jikan_endpoints(page=page_to_fetch)
         total = count_al + count_jk
         if total > 0:
             conn = get_conn()
@@ -827,7 +944,12 @@ def run_automatic_catalog_sync(force: bool = False):
                     for u in urls:
                         pool.submit(_download_image_bytes, u)
     finally:
+        _sync_in_progress = False
         _sync_lock.release()
+
+
+def trigger_background_sync(force: bool = True):
+    threading.Thread(target=lambda: run_automatic_catalog_sync(force=force), daemon=True).start()
 
 
 def start_background_scheduler():
@@ -835,7 +957,7 @@ def start_background_scheduler():
         time.sleep(1.5)
         run_automatic_catalog_sync(force=True)
         while True:
-            time.sleep(900)
+            time.sleep(max(10, SCHEDULER_POLL_SEC))
             run_automatic_catalog_sync(force=False)
 
     t = threading.Thread(target=_worker, daemon=True)
@@ -1153,7 +1275,8 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
             preset_url = form.get("preset_bg", [""])[0].strip()
             custom_url = form.get("custom_bg", [""])[0].strip()
             brightness = form.get("bg_brightness", ["bright"])[0].strip()
-            final_bg = custom_url if custom_url else preset_url
+            raw_bg = custom_url if custom_url else preset_url
+            final_bg = resolve_thumbnail_url(raw_bg) if raw_bg and raw_bg != "NONE" else raw_bg
 
             conn = get_conn()
             if final_bg:
@@ -1193,7 +1316,8 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
                 start_hook = form.get("start_hook", [""])[0].strip() or f"Opening arc of {title}."
                 story_plot = form.get("story_plot", [""])[0].strip() or f"{title} ({year}) — {genres} series."
                 ending_tone = form.get("ending_tone", [""])[0].strip() or "Complete / Ongoing"
-                poster_url = form.get("poster_url", [""])[0].strip() or fetch_reliable_poster(title)
+                raw_poster = form.get("poster_url", [""])[0].strip()
+                poster_url = resolve_thumbnail_url(raw_poster) if raw_poster else fetch_reliable_poster(title)
                 web_link = form.get("web_link", [""])[0].strip() or (
                     f"https://www.imdb.com/title/{imdb_id}/" if imdb_id.startswith("tt")
                     else f"https://www.crunchyroll.com/search?q={urllib.parse.quote(title)}"
@@ -1212,6 +1336,26 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         params = urllib.parse.parse_qs(parsed.query)
         admin_logged_in = self.is_admin()
+
+        # Live JSON endpoint for continuous background sync & UI polling
+        if parsed.path == "/api/sync":
+            should_trigger = params.get("trigger", ["0"])[0] == "1"
+            if should_trigger:
+                trigger_background_sync(force=True)
+            payload = json.dumps({
+                "ok": True,
+                "count": get_catalog_count(),
+                "syncing": _sync_in_progress,
+                "next_page": (_sync_page_cursor % MAX_SYNC_PAGES) + 1,
+                "interval_sec": AUTO_SYNC_INTERVAL_SEC,
+                "last_sync": _last_auto_sync
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
 
         # Google Search Console HTML file verification endpoint
         if GOOGLE_VERIFICATION_FILE and parsed.path.lstrip("/") == GOOGLE_VERIFICATION_FILE:
@@ -1306,7 +1450,13 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
                 prow = c_get.execute("SELECT poster_url FROM anime_catalog WHERE imdb_id = ?", (iid,)).fetchone()
                 c_get.close()
                 if prow and prow[0]:
-                    img_bytes, ctype = _download_image_bytes(prow[0])
+                    resolved_url = resolve_thumbnail_url(prow[0])
+                    img_bytes, ctype = _download_image_bytes(resolved_url)
+                    if resolved_url and resolved_url != prow[0] and resolved_url.startswith("http"):
+                        c_upd = get_conn()
+                        c_upd.execute("UPDATE anime_catalog SET poster_url = ? WHERE imdb_id = ?", (resolved_url, iid))
+                        c_upd.commit()
+                        c_upd.close()
 
             if not img_bytes and title_q:
                 fresh_url = fetch_reliable_poster(title_q)
@@ -1352,7 +1502,7 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
         ui_qs = f"theme={theme}&view={view_mode}&sz={card_sz}&sp={icon_sp}"
 
         if sync_now == "1":
-            threading.Thread(target=lambda: run_automatic_catalog_sync(force=True), daemon=True).start()
+            trigger_background_sync(force=True)
             msg_code = msg_code or "sync_started"
 
         conn = get_conn()
@@ -1580,7 +1730,7 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
             "logged_out": ("#1e293b", "Logged out of Admin Mode."),
             "bg_updated": ("#0e7490", "Global OTT Background Wallpaper & Brightness updated in SQLite!"),
             "anime_added": ("#065f46", "Your custom anime has been saved to the SQLite database!"),
-            "sync_started": ("#0e7490", "Background sync started from AniList & Jikan! Refresh in a moment to see newly added anime."),
+            "sync_started": ("#0e7490", "Continuous sync running in background — new anime will appear automatically without restarting."),
             "unauthorized": ("#991b1b", "Admin login required to change the background screen.")
         }
         toast_html = ""
@@ -1679,7 +1829,7 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
                     <select name="preset_bg" style="width:100%;padding:6px;border-radius:6px;background:#0b0f19;color:#fff;border:1px solid #475569;margin-bottom:6px;">
                         {preset_options}
                     </select>
-                    <input type="text" name="custom_bg" placeholder="Or paste custom wallpaper URL..." style="width:100%;padding:6px;border-radius:6px;background:#0b0f19;color:#fff;border:1px solid #475569;margin-bottom:6px;font-size:0.8rem;">
+                    <input type="text" name="custom_bg" placeholder="Any image, site, or YouTube URL..." style="width:100%;padding:6px;border-radius:6px;background:#0b0f19;color:#fff;border:1px solid #475569;margin-bottom:6px;font-size:0.8rem;">
                     <select name="bg_brightness" style="width:100%;padding:6px;border-radius:6px;background:#0b0f19;color:#fff;border:1px solid #475569;margin-bottom:6px;">
                         {br_options}
                     </select>
@@ -1793,7 +1943,7 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
 <title>{html.escape(page_title)}</title>
 <style>{rendered_css}</style>
 </head>
-<body>
+<body data-catalog-count="{len(all_rows)}">
 
 <nav class="navbar">
     <a class="brand" href="/?{ui_qs}">ANIME<span>BOX</span> OTT</a>
@@ -1854,9 +2004,11 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
         <input type="hidden" name="sz" value="{card_sz}">
         <input type="hidden" name="sp" value="{icon_sp}">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-            <h3>AI Search &amp; Story Matcher (Auto-Synced AniList &amp; Jikan + SQLite)</h3>
-            <div style="display:flex;align-items:center;gap:10px;">
-                <span style="font-size:0.82rem;color:#cbd5e1;">{len(all_rows)} Anime Indexed | Auto-Sync Active</span>
+            <h3>AI Search &amp; Story Matcher (Continuous AniList &amp; Jikan Sync + SQLite)</h3>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <span id="liveSyncStatus" style="font-size:0.82rem;color:#cbd5e1;">{len(all_rows)} Anime Indexed | Live Sync Active</span>
+                <button type="button" id="liveSyncBtn" class="btn-outline" style="cursor:pointer;">Sync Next Batch Now</button>
+                <button type="button" id="autoRefreshToggle" class="btn-outline" style="cursor:pointer;">Auto-Refresh: ON</button>
                 <button type="button" class="btn-outline" style="cursor:pointer;" onclick="document.getElementById('searchDrawer').classList.remove('open')">Close</button>
             </div>
         </div>
@@ -1893,7 +2045,7 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
                 <input type="text" name="voice_artists" placeholder="Voice Artists (e.g., Yumi Uchiyama, Konomi Kohara)">
                 <input type="text" name="start_hook" placeholder="Starting Premise (How story begins) *" required>
                 <input type="text" name="ending_tone" placeholder="Ending Vibe (e.g., happy, dark tragic, ongoing) *" required>
-                <input type="url" name="poster_url" placeholder="Poster Image URL (optional - auto-fetched if blank)">
+                <input type="text" name="poster_url" placeholder="Thumbnail / Image / Site / YouTube URL (optional)">
                 <input type="url" name="web_link" placeholder="Streaming / Source Link (optional)">
             </div>
             <div style="margin-top:10px;">
@@ -1950,6 +2102,58 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
             closeLightbox();
         }}
     }});
+
+    // Live catalog polling without server restarts
+    const initialCount = Number(document.body.getAttribute("data-catalog-count") || "0");
+    const statusEl = document.getElementById("liveSyncStatus");
+    const syncBtn = document.getElementById("liveSyncBtn");
+    const autoBtn = document.getElementById("autoRefreshToggle");
+    let autoRefresh = true;
+    let reloadScheduled = false;
+
+    async function pollSync(triggerNow) {{
+        try {{
+            const url = triggerNow ? "/api/sync?trigger=1" : "/api/sync";
+            const res = await fetch(url, {{ cache: "no-store" }});
+            if (!res.ok) return;
+            const data = await res.json();
+            if (statusEl) {{
+                const stateLabel = data.syncing ? "Syncing..." : `Page ${{data.next_page}} next`;
+                statusEl.textContent = `${{data.count}} Anime Indexed | ${{stateLabel}}`;
+            }}
+            if (!reloadScheduled && typeof data.count === "number" && data.count > initialCount) {{
+                reloadScheduled = true;
+                if (statusEl) {{
+                    statusEl.textContent = `${{data.count}} Anime Indexed | New anime found, updating...`;
+                }}
+                if (autoRefresh) {{
+                    window.location.reload();
+                }}
+            }}
+        }} catch (_) {{}}
+    }}
+
+    if (syncBtn) {{
+        syncBtn.addEventListener("click", function() {{
+            if (statusEl) statusEl.textContent = "Triggering next page sync...";
+            pollSync(true);
+            setTimeout(() => pollSync(false), 3500);
+        }});
+    }}
+
+    if (autoBtn) {{
+        autoBtn.addEventListener("click", function() {{
+            autoRefresh = !autoRefresh;
+            autoBtn.textContent = `Auto-Refresh: ${{autoRefresh ? "ON" : "OFF"}}`;
+            if (autoRefresh) pollSync(false);
+        }});
+    }}
+
+    setInterval(() => {{
+        if (autoRefresh && !document.hidden) {{
+            pollSync(false);
+        }}
+    }}, 15000);
 }})();
 </script>
 
