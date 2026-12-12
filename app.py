@@ -18,8 +18,8 @@ from collections import Counter
 
 DB_NAME = os.environ.get("ANIMEBOX_DB", "animebox_pro.db")
 IMG_CACHE_DIR = os.environ.get("ANIMEBOX_IMG_CACHE", "cache_imgs")
-HOST = os.environ.get("ANIMEBOX_HOST", "127.0.0.1")
-PORT = int(os.environ.get("ANIMEBOX_PORT", "8080"))
+HOST = os.environ.get("ANIMEBOX_HOST", "0.0.0.0")
+PORT = int(os.environ.get("PORT", os.environ.get("ANIMEBOX_PORT", "8080")))
 SITE_BASE_URL = os.environ.get("SITE_BASE_URL", f"http://{HOST}:{PORT}").rstrip("/")
 
 # Google Search Console verification settings:
