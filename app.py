@@ -23,10 +23,16 @@ PORT = int(os.environ.get("ANIMEBOX_PORT", "8080"))
 SITE_BASE_URL = os.environ.get("SITE_BASE_URL", f"http://{HOST}:{PORT}").rstrip("/")
 
 # Google Search Console verification settings:
-# 1) Meta tag: set GOOGLE_SITE_VERIFICATION to the content token (e.g., "abc123XYZ...")
-# 2) HTML file: set GOOGLE_VERIFICATION_FILE to exact filename (e.g., "google1234567890abcdef.html")
-GOOGLE_SITE_VERIFICATION = os.environ.get("GOOGLE_SITE_VERIFICATION", "").strip()
-GOOGLE_VERIFICATION_FILE = os.environ.get("GOOGLE_VERIFICATION_FILE", "").strip()
+# 1) Meta tag: set GOOGLE_SITE_VERIFICATION to override, otherwise uses your token below
+# 2) HTML file: set GOOGLE_VERIFICATION_FILE to exact filename (e.g., "google6bca18c0f967e47f.html")
+GOOGLE_SITE_VERIFICATION = (
+    os.environ.get("GOOGLE_SITE_VERIFICATION", "").strip()
+    or "dfJM1SzxZmGjrgPf_HhWQbc2i_Ftk77c9csRRk5crAI"
+)
+GOOGLE_VERIFICATION_FILE = (
+    os.environ.get("GOOGLE_VERIFICATION_FILE", "").strip()
+    or "google6bca18c0f967e47f.html"
+)
 
 ADMIN_PASSWORD = os.environ.get("ANIMEBOX_ADMIN_PASSWORD", "admin123")
 ADMIN_TOKEN = hashlib.sha256(f"animebox_salt_{ADMIN_PASSWORD}".encode()).hexdigest()
@@ -1927,7 +1933,7 @@ class AnimeBoxHandler(BaseHTTPRequestHandler):
         ])
 
         google_meta_tag = (
-            f'<meta name="google-site-verification" content="{html.escape(GOOGLE_SITE_VERIFICATION, quote=True)}">'
+            f'<meta name="google-site-verification" content="{html.escape(GOOGLE_SITE_VERIFICATION, quote=True)}" />'
             if GOOGLE_SITE_VERIFICATION else ""
         )
 
